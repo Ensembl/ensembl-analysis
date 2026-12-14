@@ -71,6 +71,7 @@ sub default_options {
     'dna_db_port'               => '',                                                                                # port for dna db host
     'rnaseq_summary_file'       => '' || catfile( $self->o('rnaseq_dir'), $self->o('species_name') . '.csv' ),        # Set this if you have a pre-existing cvs file with the expected columns
     'rnaseq_summary_file_genus' => '' || catfile( $self->o('rnaseq_dir'), $self->o('species_name') . '_gen.csv' ),    # Set this if you have a pre-existing genus level cvs file with the expected columns
+    'rnaseq_summary_file_selected' => '' || catfile( $self->o('rnaseq_dir'), $self->o('species_name') . '_selected.csv' ),
     rnaseq_study_accession => '',
     'rnasamba_tsv_file'         => '' || catfile( $self->o('pcp_dir'), $self->o('pcp_db_name') . '_RNAsamba.tsv' ),
     'cpc2_fasta_file'           => '' || catfile( $self->o('pcp_dir'), $self->o('pcp_db_name') . '.fasta' ),
@@ -398,24 +399,62 @@ sub pipeline_analyses {
       -module     => 'Bio::EnsEMBL::Hive::RunnableDB::SystemCmd',
       -rc_name    => 'default',
       -parameters => {
-        cmd => 'EXIT_CODE=0; for F in ' . join( ' ',
-          $self->o('uniprot_blast_exe_path')
-          ) . '; do which "$F"; if [ "$?" == 1 ]; then EXIT_CODE=1;fi; done; '
+        cmd => 'EXIT_CODE=0; for F in ' . join( ' ', $self->o('uniprot_blast_exe_path') )
+          . '; do which "$F"; if [ "$?" == 1 ]; then EXIT_CODE=1;fi; done; '
           . 'if [ $EXIT_CODE -eq 1 ];then exit $EXIT_CODE;fi; '
-          . 'for D in ' . join( ' ',
-          $self->o('output_dir'),
-          $self->o('input_dir'),
-          $self->o('merge_dir'),
-          ) . '; do mkdir -p "$D"; done; '
-          . 'which lfs > /dev/null; if [ $? -eq 0 ]; then for D in ' . join( ' ',
-          $self->o('output_dir'),
-          $self->o('merge_dir'),
-          $self->o('input_dir')
-          ) . '; do lfs getdirstripe -q $D > /dev/null; if [ $? -eq 0 ]; then lfs setstripe -c -1 $D;fi;done;fi',
+          . 'for D in ' . join( ' ', $self->o('output_dir'), $self->o('input_dir'), $self->o('merge_dir') )
+          . '; do mkdir -p "$D"; done; '
+          . 'which lfs > /dev/null; if [ $? -eq 0 ]; then for D in '
+          . join( ' ', $self->o('output_dir'), $self->o('merge_dir'), $self->o('input_dir') )
+          . '; do lfs getdirstripe -q $D > /dev/null; if [ $? -eq 0 ]; then lfs setstripe -c -1 $D;fi;done;fi',
       },
       -flow_into => {
-        '1->A' => [ 'create_fastq_download_jobs', 'index_rnaseq_genome_file' ],
+        1 => ['select_rnaseq_summary_file'],
+      },
+    },
+
+    {
+      -logic_name => 'select_rnaseq_summary_file',
+      -module     => 'Bio::EnsEMBL::Hive::RunnableDB::SystemCmd',
+      -rc_name    => 'default',
+      -parameters => {
+        cmd => 'SPECIES_FILE="' . $self->o('rnaseq_summary_file') . '"; '
+          . 'GENUS_FILE="' . $self->o('rnaseq_summary_file_genus') . '"; '
+          . 'SELECTED_FILE="' . $self->o('rnaseq_summary_file_selected') . '"; '
+          . 'if [ ! -s "$SPECIES_FILE" ] || [ ! -s "$GENUS_FILE" ]; then '
+          . 'echo "RNA-seq summary files must both exist and be non-empty" >&2; exit 1; fi; '
+          . 'SPECIES_RUN_COUNT=$(awk -F "\t" "NR > 1 && \$4 != \"\" && !seen[\$4]++ { count++ } END { print count + 0 }" "$SPECIES_FILE"); '
+          . 'if [ "$SPECIES_RUN_COUNT" -lt 5 ]; then '
+          . 'cp -f "$GENUS_FILE" "$SELECTED_FILE"; '
+          . 'else cp -f "$SPECIES_FILE" "$SELECTED_FILE"; fi',
+      },
+      -flow_into => {
+        '1->A' => ['merge_species_rnaseq_runs', 'index_rnaseq_genome_file'],
         'A->1' => ['parse_summary_file'],
+      },
+    },
+
+    {
+      -logic_name => 'merge_species_rnaseq_runs',
+      -module     => 'Bio::EnsEMBL::Hive::RunnableDB::SystemCmd',
+      -rc_name    => 'default',
+      -parameters => {
+        cmd => 'SPECIES_FILE="' . $self->o('rnaseq_summary_file') . '"; '
+          . 'GENUS_FILE="' . $self->o('rnaseq_summary_file_genus') . '"; '
+          . 'SELECTED_FILE="' . $self->o('rnaseq_summary_file_selected') . '"; '
+          . 'SPECIES_RUN_COUNT=$(awk -F "\t" "NR > 1 && \$4 != \"\" && !seen[\$4]++ { count++ } END { print count + 0 }" "$SPECIES_FILE"); '
+          . 'if [ "$SPECIES_RUN_COUNT" -ge 5 ]; then exit 0; fi; '
+          . 'if [ "$(head -n 1 "$SPECIES_FILE")" != "$(head -n 1 "$GENUS_FILE")" ]; then '
+          . 'echo "RNA-seq summary file headers differ" >&2; exit 1; fi; '
+          . 'TMP_FILE="${SELECTED_FILE}.tmp.$$"; '
+          . 'head -n 1 "$GENUS_FILE" > "$TMP_FILE" && tail -n +2 "$GENUS_FILE" >> "$TMP_FILE" && '
+          . 'awk -F "\t" \'NR == FNR { seen[$4]=1; next } FNR > 1 && $4 != "" && !seen[$4]++\' '
+          . '"$GENUS_FILE" "$SPECIES_FILE" >> "$TMP_FILE" && '
+          . 'mv "$TMP_FILE" "$SELECTED_FILE"; STATUS=$?; '
+          . 'if [ "$STATUS" -ne 0 ]; then rm -f "$TMP_FILE"; exit "$STATUS"; fi',
+      },
+      -flow_into => {
+        1 => ['create_fastq_download_jobs'],
       },
     },
 
@@ -423,7 +462,7 @@ sub pipeline_analyses {
       -logic_name => 'create_fastq_download_jobs',
       -module     => 'Bio::EnsEMBL::Hive::RunnableDB::JobFactory',
       -parameters => {
-        inputfile    => $self->o('rnaseq_summary_file'),
+        inputfile    => $self->o('rnaseq_summary_file_selected'),
         column_names => $self->o('file_columns'),
         delimiter    => '\t',
       },
@@ -479,7 +518,7 @@ sub pipeline_analyses {
       -parameters => {
         column_names      => $self->o('file_columns'),
         sample_column     => $self->o('read_group_tag'),
-        inputfile         => $self->o('rnaseq_summary_file'),
+        inputfile         => $self->o('rnaseq_summary_file_selected'),
         delimiter         => $self->o('summary_file_delimiter'),
         csvfile_table     => $self->o('summary_csv_table'),
         pairing_regex     => $self->o('pairing_regex'),
@@ -551,7 +590,7 @@ sub pipeline_analyses {
       -parameters => {
         output_dir => catdir( $self->o('output_dir'), 'scallop' ),
         scallop_path        => $self->o('scallop_path'),
-        csv_summary_file       => $self->o('rnaseq_summary_file'),
+        csv_summary_file       => $self->o('rnaseq_summary_file_selected'),
         csv_summary_file_genus => $self->o('rnaseq_summary_file_genus'),
         num_threads            => $self->o('scallop_threads'),
       },
@@ -567,7 +606,7 @@ sub pipeline_analyses {
       -parameters => {
         output_dir => catdir( $self->o('output_dir'), 'scallop' ),
         scallop_path        => $self->o('scallop_path'),
-        csv_summary_file       => $self->o('rnaseq_summary_file'),
+        csv_summary_file       => $self->o('rnaseq_summary_file_selected'),
         csv_summary_file_genus => $self->o('rnaseq_summary_file_genus'),
         num_threads            => $self->o('scallop_threads'),
       },
@@ -583,7 +622,7 @@ sub pipeline_analyses {
       -parameters => {
         output_dir => catdir( $self->o('output_dir'), 'scallop' ),
         scallop_path        => $self->o('scallop_path'),
-        csv_summary_file       => $self->o('rnaseq_summary_file'),
+        csv_summary_file       => $self->o('rnaseq_summary_file_selected'),
         csv_summary_file_genus => $self->o('rnaseq_summary_file_genus'),
         num_threads            => $self->o('scallop_threads'),
       },
@@ -597,7 +636,7 @@ sub pipeline_analyses {
         input_gtf_dirs => [ catdir( $self->o('output_dir'), 'scallop' ) ],
         stringtie_merge_dir => catdir( $self->o('output_dir'), 'scallop', 'merge' ),
         stringtie2_path     => $self->o('stringtie2_path'),
-        csv_summary_file    => $self->o('rnaseq_summary_file'),
+        csv_summary_file    => $self->o('rnaseq_summary_file_selected'),
         csv_summary_file_genus => $self->o('rnaseq_summary_file_genus'),
         num_threads            => $self->o('scallop_threads'),
 
