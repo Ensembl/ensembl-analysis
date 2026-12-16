@@ -1457,14 +1457,18 @@ sub trim_3prime_utr_short_read {
 =head2 _calculate_3prime_utr_end
 
  Arg [1]    : String, the sequence of the last coding exon
- Arg [2]    : Integer, the translation end within the terminal exon
+ Arg [2]    : Integer, the number of coding bases in the terminal exon
  Arg [3]    : String, the polyadenylation signal
  Arg [4]    : String, the cleavage signal
  Returntype : List containing the UTR length, PAS position, and cleavage position
  Description: Calculate the endpoint used when trimming a short-read 3' UTR.
-              The cleavage position is relative to the search window, so the
-              window offset must be included. The returned endpoint is the
-              number of UTR bases beyond the CDS, not an absolute exon position.
+              The PAS search starts at the first base after the CDS, so a PAS
+              within the CDS cannot mask a downstream signal. The cleavage
+              position is relative to the search window, so the window offset
+              must be included. The returned endpoint is the number of UTR
+              bases beyond the CDS, not an absolute exon position. When a
+              cleavage signal is found, the endpoint is immediately before
+              the CA motif; the motif itself is not retained.
 
 =cut
 
@@ -1472,14 +1476,18 @@ sub _calculate_3prime_utr_end {
   my ($self, $sequence, $translation_end, $pas_signal, $cleavage_signal) = @_;
 
   my $default_end = 1000; # If there is no signal/cleavage, the max 3' end is 1000bp
-  my $polya_pos = index($sequence, $pas_signal);
+  my $polya_pos = index($sequence, $pas_signal, $translation_end);
   return ($default_end, $polya_pos, undef)
-    if $polya_pos == -1 or $polya_pos < $translation_end;
+    if $polya_pos == -1;
 
   my $cleavage_window_offset = 14;
   my $cleavage_window_length = 15;
+  my $cleavage_window_start = $polya_pos + $cleavage_window_offset;
+  my $cleavage_window = $cleavage_window_start < length($sequence)
+    ? substr($sequence, $cleavage_window_start, $cleavage_window_length)
+    : '';
   my $cleavage_pos = index(
-    substr($sequence, $polya_pos + $cleavage_window_offset, $cleavage_window_length),
+    $cleavage_window,
     $cleavage_signal,
   );
   my $cleavage_offset = $cleavage_pos == -1 ? $cleavage_window_length : $cleavage_pos;
@@ -1499,8 +1507,10 @@ sub _calculate_3prime_utr_end {
  Arg [5]    : Integer, desired UTR length beyond the CDS
  Returntype : List containing the trimmed exon start and end
  Description: Convert a CDS-relative 3' UTR length into exon coordinates.
-              Translation end and UTR length are deliberately kept as separate
-              quantities so the CDS is not counted twice.
+              The returned coordinates are 1-based and inclusive, and retain
+              exactly translation_end + utr_length bases when trimming is
+              required. Translation end and UTR length are deliberately kept
+              as separate quantities so the CDS is not counted twice.
 
 =cut
 
@@ -1512,9 +1522,9 @@ sub _calculate_3prime_utr_exon_bounds {
     if $utr_length >= $exon_length - $translation_end;
 
   if ($strand == 1) {
-    return ($exon_start, $exon_start + $translation_end + $utr_length);
+    return ($exon_start, $exon_start + $translation_end + $utr_length - 1);
   }
-  return ($exon_end - $translation_end - $utr_length, $exon_end);
+  return ($exon_end - $translation_end - $utr_length + 1, $exon_end);
 }
 
 =head2 acceptor_genes

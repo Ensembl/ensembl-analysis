@@ -18,6 +18,16 @@ use strict;
 use warnings;
 
 use Test::More;
+use Bio::EnsEMBL::Exon;
+use Bio::EnsEMBL::Slice;
+use Bio::EnsEMBL::Transcript;
+use Bio::EnsEMBL::Translation;
+
+{
+  package LocalHiveUTRAddition;
+  our @ISA = ('Bio::EnsEMBL::Analysis::Hive::RunnableDB::HiveUTRAddition');
+  sub say_with_header { }
+}
 
 #use Bio::EnsEMBL::Test::TestUtils;
 #use Bio::EnsEMBL::Test::MultiTestDB;
@@ -29,7 +39,7 @@ use Test::More;
 use_ok('Bio::EnsEMBL::Analysis::Hive::RunnableDB::HiveUTRAddition');
 
 subtest '_calculate_3prime_utr_end' => sub {
-  my $runnable = bless {}, 'Bio::EnsEMBL::Analysis::Hive::RunnableDB::HiveUTRAddition';
+  my $runnable = bless {}, 'LocalHiveUTRAddition';
   my $pas = 'AATAAA';
   my $cleavage = 'CA';
 
@@ -40,6 +50,13 @@ subtest '_calculate_3prime_utr_end' => sub {
   is($pas_pos, 20, 'reports the PAS position');
   is($cleavage_pos, 10, 'reports cleavage position relative to the window');
   is($end, 24, 'returns the UTR length after the CDS');
+
+  ($end, $pas_pos, $cleavage_pos) = $runnable->_calculate_3prime_utr_end(
+    ('G' x 10) . $pas . ('G' x 10) . $pas . ('T' x 40),
+    20, $pas, $cleavage,
+  );
+  is($pas_pos, 26, 'ignores a PAS within the CDS and finds the downstream PAS');
+  is($cleavage_pos, -1, 'reports that cleavage is absent after the downstream PAS');
 
   ($end, $pas_pos, $cleavage_pos) = $runnable->_calculate_3prime_utr_end(
     ('G' x 20) . $pas . ('T' x 40), 20, $pas, $cleavage,
@@ -53,20 +70,85 @@ subtest '_calculate_3prime_utr_end' => sub {
   is($end, 1000, 'uses the maximum endpoint when PAS is before the CDS end');
   is($cleavage_pos, undef, 'does not search for cleavage before the CDS end');
 
+  ($end, $pas_pos, $cleavage_pos) = $runnable->_calculate_3prime_utr_end(
+    ('G' x 20), 20, $pas, $cleavage,
+  );
+  is($end, 1000, 'uses the maximum endpoint when no PAS is present');
+  is($pas_pos, -1, 'reports that no PAS is present');
+  is($cleavage_pos, undef, 'does not search for cleavage without a PAS');
+
+  my @warnings;
+  {
+    local $SIG{__WARN__} = sub { push @warnings, @_ };
+    ($end, $pas_pos, $cleavage_pos) = $runnable->_calculate_3prime_utr_end(
+      ('G' x 20) . $pas,
+      20, $pas, $cleavage,
+    );
+  }
+  is($cleavage_pos, -1, 'reports that cleavage is absent when the PAS is near the exon boundary');
+  is_deeply(\@warnings, [], 'does not search beyond the exon sequence');
+
   my ($start, $exon_end) = $runnable->_calculate_3prime_utr_exon_bounds(
     100, 199, 1, 20, 24,
   );
-  is_deeply([$start, $exon_end], [100, 144], 'trims the forward-strand exon at the calculated endpoint');
+  is_deeply([$start, $exon_end], [100, 143], 'trims the forward-strand exon at the calculated endpoint');
 
   ($start, $exon_end) = $runnable->_calculate_3prime_utr_exon_bounds(
     100, 199, -1, 20, 24,
   );
-  is_deeply([$start, $exon_end], [155, 199], 'trims the reverse-strand exon at the calculated endpoint');
+  is_deeply([$start, $exon_end], [156, 199], 'trims the reverse-strand exon at the calculated endpoint');
+
+  ($start, $exon_end) = $runnable->_calculate_3prime_utr_exon_bounds(
+    100, 1199, 1, 20, 1000,
+  );
+  is_deeply([$start, $exon_end], [100, 1119], 'retains exactly 1,000 UTR bases for a long fallback exon');
 
   ($start, $exon_end) = $runnable->_calculate_3prime_utr_exon_bounds(
     100, 199, 1, 20, 1000,
   );
   is_deeply([$start, $exon_end], [100, 199], 'does not extend beyond the existing exon');
+};
+
+subtest 'trim_3prime_utr_short_read' => sub {
+  my $pas = 'AATAAA';
+  my $cleavage = 'CA';
+  my $sequence = ('ATG' x 7) . $pas . ('T' x 18) . $cleavage . ('G' x 20);
+  my $slice = Bio::EnsEMBL::Slice->new(
+    -SEQ => $sequence,
+    -SEQ_REGION_NAME => 'test',
+    -SEQ_REGION_LENGTH => length($sequence),
+    -START => 1,
+    -END => length($sequence),
+    -STRAND => 1,
+  );
+  my $exon = Bio::EnsEMBL::Exon->new(
+    -START => 1,
+    -END => length($sequence),
+    -STRAND => 1,
+    -SLICE => $slice,
+    -PHASE => 0,
+    -END_PHASE => 0,
+  );
+  my $transcript = Bio::EnsEMBL::Transcript->new(
+    -EXONS => [$exon],
+    -STRAND => 1,
+    -SLICE => $slice,
+  );
+  $transcript->translation(Bio::EnsEMBL::Translation->new(
+    -START_EXON => $exon,
+    -END_EXON => $exon,
+    -SEQ_START => 1,
+    -SEQ_END => 21,
+  ));
+
+  my $protein = $transcript->translation->seq;
+  my $runnable = bless {}, 'LocalHiveUTRAddition';
+  my $trimmed = $runnable->trim_3prime_utr_short_read($transcript);
+
+  is($trimmed->get_all_Exons->[0]->start, 1, 'keeps the coding start coordinate');
+  is($trimmed->get_all_Exons->[0]->end, 45, 'trims the exon immediately before the cleavage motif');
+  is($trimmed->translation->seq, $protein, 'keeps the translation sequence unchanged');
+  is($trimmed->translate->seq, $protein, 'the trimmed transcript translates to the same protein');
 };
 
 TODO: {
