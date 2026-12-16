@@ -789,7 +789,7 @@ sub pipeline_analyses {
       -module     => 'Bio::EnsEMBL::Hive::RunnableDB::SystemCmd',
       -rc_name => '1GB',
       -parameters => {
-          cmd => 'python ' . catfile( $self->o('enscode_root_dir'), 'ensembl-genes', 'src', 'python', 'ensembl', 'genes','transcriptomic_data','get_transcriptomic_data.py' ) . ' -t  ' . $self->o('genus_taxon_id') .' -f ' . $self->o('rnaseq_summary_file_genus') . ' --read_type short --tree -l 100' . ' && if [ -s "'.$self->o('rnaseq_summary_file').'" ] ; then mv ' . $self->o('rnaseq_summary_file_genus') . ' '.$self->o('rnaseq_summary_file').' ; fi',
+          cmd => 'python ' . catfile( $self->o('enscode_root_dir'), 'ensembl-genes', 'src', 'python', 'ensembl', 'genes','transcriptomic_data','get_transcriptomic_data.py' ) . ' -t  ' . $self->o('genus_taxon_id') .' -f ' . $self->o('rnaseq_summary_file_genus') . ' --read_type short --tree -l 100' ,
       },
       -flow_into => {
         1 => ['download_long_read_csv'],
